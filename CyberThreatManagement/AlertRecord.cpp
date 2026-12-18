@@ -6,7 +6,10 @@ using namespace std;
 AlertRecord::AlertRecord() {
     head = NULL;
     tail = NULL;
+    freePool = NULL;
+    undoTop = NULL;
     count = 0;
+    poolSize = 0;
 }
 
 AlertRecord::~AlertRecord() {
@@ -16,9 +19,51 @@ AlertRecord::~AlertRecord() {
         delete current;
         current = nextNode;
     }
+    while (freePool != NULL) {
+        RecordNode* nextPool = freePool->next;
+        delete freePool;
+        freePool = nextPool;
+    }
+    while (undoTop != NULL) {
+        UndoAction* nextUndo = undoTop->next;
+        delete undoTop;
+        undoTop = nextUndo;
+    }
     head = NULL;
     tail = NULL;
     count = 0;
+    poolSize = 0;
+}
+
+RecordNode* AlertRecord::allocateNode(const Alert& alert) {
+    RecordNode* node = NULL;
+    if (freePool != NULL) {
+        node = freePool;
+        freePool = freePool->next;
+        poolSize--;
+    } else {
+        node = new RecordNode;
+    }
+    node->data = alert;
+    node->prev = NULL;
+    node->next = NULL;
+    return node;
+}
+
+void AlertRecord::recycleNode(RecordNode* node) {
+    node->prev = NULL;
+    node->next = freePool;
+    freePool = node;
+    poolSize++;
+}
+
+void AlertRecord::pushUndo(int type, const Alert& snapshot, const string& previousStatus) {
+    UndoAction* action = new UndoAction;
+    action->type = type;
+    action->snapshot = snapshot;
+    action->previousStatus = previousStatus;
+    action->next = undoTop;
+    undoTop = action;
 }
 
 RecordNode* AlertRecord::findNodeById(int id) const {
@@ -32,75 +77,65 @@ RecordNode* AlertRecord::findNodeById(int id) const {
     return NULL;
 }
 
-RecordNode* AlertRecord::splitList(RecordNode* start) {
-    RecordNode* fast = start;
-    RecordNode* slow = start;
-    while (fast->next != NULL && fast->next->next != NULL) {
-        fast = fast->next->next;
-        slow = slow->next;
+bool AlertRecord::compareAlerts(const Alert& a, const Alert& b) const {
+    if (a.timestampMinute != b.timestampMinute) {
+        return a.timestampMinute < b.timestampMinute;
     }
-    RecordNode* secondHalf = slow->next;
-    slow->next = NULL;
-    if (secondHalf != NULL) {
-        secondHalf->prev = NULL;
+    if (a.severity != b.severity) {
+        return a.severity > b.severity;
     }
-    return secondHalf;
+    return a.id < b.id;
 }
 
-RecordNode* AlertRecord::mergeSortedLists(RecordNode* first, RecordNode* second) {
-    if (first == NULL) {
-        return second;
-    }
-    if (second == NULL) {
-        return first;
-    }
-
-    bool takeFirst = false;
-    if (first->data.timestampMinute != second->data.timestampMinute) {
-        takeFirst = first->data.timestampMinute < second->data.timestampMinute;
-    } else if (first->data.severity != second->data.severity) {
-        takeFirst = first->data.severity > second->data.severity;
-    } else {
-        takeFirst = first->data.id < second->data.id;
-    }
-
-    if (takeFirst) {
-        first->next = mergeSortedLists(first->next, second);
-        if (first->next != NULL) {
-            first->next->prev = first;
-        }
-        first->prev = NULL;
-        return first;
-    } else {
-        second->next = mergeSortedLists(first, second->next);
-        if (second->next != NULL) {
-            second->next->prev = second;
-        }
-        second->prev = NULL;
-        return second;
-    }
-}
-
-RecordNode* AlertRecord::mergeSort(RecordNode* start) {
-    if (start == NULL || start->next == NULL) {
-        return start;
-    }
-    RecordNode* secondHalf = splitList(start);
-    start = mergeSort(start);
-    secondHalf = mergeSort(secondHalf);
-    return mergeSortedLists(start, secondHalf);
-}
-
-void AlertRecord::refreshTail() {
-    if (head == NULL) {
-        tail = NULL;
-        return;
-    }
-    RecordNode* current = head;
-    while (current->next != NULL) {
+RecordNode* AlertRecord::splitBySize(RecordNode* start, int size) {
+    RecordNode* current = start;
+    for (int i = 1; current != NULL && i < size; i++) {
         current = current->next;
     }
-    tail = current;
+    if (current == NULL) {
+        return NULL;
+    }
+    RecordNode* rest = current->next;
+    current->next = NULL;
+    if (rest != NULL) {
+        rest->prev = NULL;
+    }
+    return rest;
+}
+
+RecordNode* AlertRecord::mergePair(RecordNode* first, RecordNode* second, RecordNode*& mergedTail) {
+    RecordNode dummy;
+    dummy.prev = NULL;
+    dummy.next = NULL;
+    RecordNode* current = &dummy;
+
+    while (first != NULL && second != NULL) {
+        if (compareAlerts(first->data, second->data)) {
+            current->next = first;
+            first->prev = current;
+            first = first->next;
+        } else {
+            current->next = second;
+            second->prev = current;
+            second = second->next;
+        }
+        current = current->next;
+    }
+
+    RecordNode* remaining = (first != NULL) ? first : second;
+    while (remaining != NULL) {
+        current->next = remaining;
+        remaining->prev = current;
+        current = current->next;
+        remaining = remaining->next;
+    }
+
+    mergedTail = current;
+    RecordNode* mergedHead = dummy.next;
+    if (mergedHead != NULL) {
+        mergedHead->prev = NULL;
+    }
+    return mergedHead;
 }
 
 bool AlertRecord::addAlert(const Alert& alert) {
@@ -108,11 +143,7 @@ bool AlertRecord::addAlert(const Alert& alert) {
         return false;
     }
 
-    RecordNode* newNode = new RecordNode;
-    newNode->data = alert;
-    newNode->prev = NULL;
-    newNode->next = NULL;
-
+    RecordNode* newNode = allocateNode(alert);
     if (head == NULL) {
         head = newNode;
         tail = newNode;
@@ -122,6 +153,7 @@ bool AlertRecord::addAlert(const Alert& alert) {
         tail = newNode;
     }
     count++;
+    pushUndo(1, alert, "");
     return true;
 }
 
@@ -159,8 +191,88 @@ void AlertRecord::sortByTimestamp() {
     if (head == NULL || head->next == NULL) {
         return;
     }
-    head = mergeSort(head);
-    refreshTail();
+
+    RecordNode dummy;
+    dummy.prev = NULL;
+    dummy.next = head;
+
+    for (int step = 1; step < count; step *= 2) {
+        RecordNode* prevTail = &dummy;
+        RecordNode* current = dummy.next;
+
+        while (current != NULL) {
+            RecordNode* left = current;
+            RecordNode* right = splitBySize(left, step);
+            current = splitBySize(right, step);
+
+            RecordNode* mergedTail = NULL;
+            RecordNode* mergedHead = mergePair(left, right, mergedTail);
+            prevTail->next = mergedHead;
+            if (mergedHead != NULL) {
+                mergedHead->prev = prevTail;
+            }
+            if (mergedTail != NULL) {
+                prevTail = mergedTail;
+            }
+        }
+    }
+
+    head = dummy.next;
+    if (head != NULL) {
+        head->prev = NULL;
+    }
+    tail = head;
+    while (tail != NULL && tail->next != NULL) {
+        tail = tail->next;
+    }
+}
+
+bool AlertRecord::undoLastAction() {
+    if (undoTop == NULL) {
+        return false;
+    }
+
+    UndoAction* action = undoTop;
+    undoTop = undoTop->next;
+
+    if (action->type == 1) {
+        RecordNode* node = findNodeById(action->snapshot.id);
+        if (node != NULL) {
+            if (node->prev != NULL) {
+                node->prev->next = node->next;
+            } else {
+                head = node->next;
+            }
+            if (node->next != NULL) {
+                node->next->prev = node->prev;
+            } else {
+                tail = node->prev;
+            }
+            recycleNode(node);
+            count--;
+        }
+    } else if (action->type == 2) {
+        RecordNode* node = findNodeById(action->snapshot.id);
+        if (node != NULL) {
+            node->data.status = action->previousStatus;
+        }
+    } else if (action->type == 3) {
+        if (findNodeById(action->snapshot.id) == NULL) {
+            RecordNode* restored = allocateNode(action->snapshot);
+            if (head == NULL) {
+                head = restored;
+                tail = restored;
+            } else {
+                tail->next = restored;
+                restored->prev = tail;
+                tail = restored;
+            }
+            count++;
+        }
+    }
+
+    delete action;
+    return true;
 }
 
 Alert* AlertRecord::findAlertById(int id) {
@@ -184,6 +296,7 @@ bool AlertRecord::updateAlertStatus(int id, const string& newStatus) {
     if (target == NULL) {
         return false;
     }
+    pushUndo(2, *target, target->status);
     target->status = newStatus;
     return true;
 }
@@ -193,6 +306,8 @@ bool AlertRecord::deleteAlert(int id) {
     if (current == NULL) {
         return false;
     }
+
+    pushUndo(3, current->data, current->data.status);
 
     if (current->prev != NULL) {
         current->prev->next = current->next;
@@ -206,13 +321,17 @@ bool AlertRecord::deleteAlert(int id) {
         tail = current->prev;
     }
 
-    delete current;
+    recycleNode(current);
     count--;
     return true;
 }
 
 int AlertRecord::getCount() const {
     return count;
+}
+
+int AlertRecord::getPoolSize() const {
+    return poolSize;
 }
 
 bool AlertRecord::isEmpty() const {
