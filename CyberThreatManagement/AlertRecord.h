@@ -5,6 +5,7 @@
 
 struct RecordNode {
     Alert data;
+    RecordNode* prev;
     RecordNode* next;
 };
 
@@ -15,6 +16,10 @@ private:
     int count;
 
     RecordNode* findNodeById(int id) const;
+    RecordNode* splitList(RecordNode* start);
+    RecordNode* mergeSortedLists(RecordNode* first, RecordNode* second);
+    RecordNode* mergeSort(RecordNode* start);
+    void refreshTail();
 
 public:
     AlertRecord();
@@ -22,6 +27,8 @@ public:
 
     bool addAlert(const Alert& alert);
     void displayAllAlerts() const;
+    void displayAllAlertsReverse() const;
+    void sortByTimestamp();
     Alert* findAlertById(int id);
     const Alert* findAlertById(int id) const;
     bool updateAlertStatus(int id, const std::string& newStatus);
